@@ -26,42 +26,46 @@ __device__ __forceinline__ void copy16(__nv_bfloat16* dst, const __nv_bfloat16* 
 
 // Eight 16-byte segments per physical input row. The ninth segment in the
 // shared stride rotates each row's starting bank for the warp matrix loads.
+template<int TileRows, int TileCols>
 struct alignas(16) Stage {
-    __nv_bfloat16 x[64][72];
-    __nv_bfloat16 w[64][72];
+    __nv_bfloat16 x[TileRows][72];
+    __nv_bfloat16 w[TileCols][72];
 };
 
-__device__ __forceinline__ void fetch(Stage& s,
+template<int TileRows, int TileCols>
+__device__ __forceinline__ void fetch(Stage<TileRows, TileCols>& s,
                                       const __nv_bfloat16* x, const __nv_bfloat16* w,
-                                      int row, int col, int k, int m) {
+                                       int row, int col, int k, int first_row, int m) {
+    constexpr int segments = (TileRows > TileCols ? TileRows : TileCols) * 8;
     #pragma unroll
-    for (int offset = 0; offset < 512; offset += 128) {
+    for (int offset = 0; offset < segments; offset += 128) {
         const int seg = offset + threadIdx.x;
         const int r = seg / 8, c = (seg % 8) * 8;
-        const bool valid = row + r < m;
-        const int src_row = valid ? row + r : 0;
-        copy16(&s.x[r][c], x + src_row * 3072 + k + c, valid ? 16 : 0);
-        copy16(&s.w[r][c], w + (col + r) * 3072 + k + c, 16);
+        if (offset < TileRows * 8) {
+            const bool valid = row + r >= first_row && row + r < m;
+            const int src_row = valid ? row + r : 0;
+            copy16(&s.x[r][c], x + src_row * 3072 + k + c, valid ? 16 : 0);
+        }
+        if (offset < TileCols * 8)
+            copy16(&s.w[r][c], w + (col + r) * 3072 + k + c, 16);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__global__ __launch_bounds__(128) void tiled(const __nv_bfloat16* __restrict__ x,
-                                              const __nv_bfloat16* __restrict__ w,
-                                              float* __restrict__ y, int m, int n) {
-    __shared__ Stage stages[2];
-    const int row = blockIdx.y * 64, col = blockIdx.x * 64;
+template<int TileRows, int TileCols>
+__device__ __forceinline__ void accumulate_tiled(Stage<TileRows, TileCols> (&stages)[2],
+        const __nv_bfloat16* x, const __nv_bfloat16* w,
+        int row, int col, int first_row, int m, float (&acc)[2][4][4]) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int wm = (warp / 2) * 32, wn = (warp % 2) * 32;
-    float acc[2][4][4] = {};
-    fetch(stages[0], x, w, row, col, 0, m);
+    const int wm = (warp / (TileCols / 32)) * 32, wn = (warp % (TileCols / 32)) * 32;
+    fetch(stages[0], x, w, row, col, 0, first_row, m);
     #pragma unroll 1
     for (int tile = 0; tile < 48; ++tile) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         if (tile != 47)
-            fetch(stages[(tile + 1) & 1], x, w, row, col, (tile + 1) * 64, m);
-        const Stage& s = stages[tile & 1];
+            fetch(stages[(tile + 1) & 1], x, w, row, col, (tile + 1) * 64, first_row, m);
+        const auto& s = stages[tile & 1];
         #pragma unroll
         for (int k = 0; k < 64; k += 16) {
             unsigned a[2][4], b[4][2];
@@ -87,6 +91,17 @@ __global__ __launch_bounds__(128) void tiled(const __nv_bfloat16* __restrict__ x
                     mma(acc[i][j], a[i], b[j]);
         }
     }
+}
+
+__global__ __launch_bounds__(128) void tiled(const __nv_bfloat16* __restrict__ x,
+                                              const __nv_bfloat16* __restrict__ w,
+                                              float* __restrict__ y, int m, int n) {
+    __shared__ Stage<64, 64> stages[2];
+    const int row = blockIdx.y * 64, col = blockIdx.x * 64;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int wm = (warp / 2) * 32, wn = (warp % 2) * 32;
+    float acc[2][4][4] = {};
+    accumulate_tiled(stages, x, w, row, col, 0, m, acc);
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         #pragma unroll
@@ -232,7 +247,16 @@ __device__ __forceinline__ void score_mma(float (&c)[4], unsigned a0, unsigned a
 
 // A warp multiplies sixteen block keys by all eight heads of each query.
 // Four adjacent lanes own the eight head scores for one block.
-__device__ __forceinline__ void score_write(const float (&c)[4], float* dst,
+__device__ __forceinline__ void store_score(float* dst, int index, float value) {
+    dst[index] = value;
+}
+
+__device__ __forceinline__ void store_score(unsigned* dst, int index, float value) {
+    dst[index] = __float_as_uint(value) & 0x7fffffffU;
+}
+
+template<typename Score>
+__device__ __forceinline__ void score_write(const float (&c)[4], Score* dst,
                                              int n, int count) {
     int lane = threadIdx.x & 31;
     float lo = fmaxf(c[0], 0.f) + fmaxf(c[1], 0.f);
@@ -243,8 +267,8 @@ __device__ __forceinline__ void score_write(const float (&c)[4], float* dst,
         hi += __shfl_xor_sync(0xffffffff, hi, delta, 4);
     }
     if ((lane & 3) == 0) {
-        if (n < count) dst[n] = lo * 0.08838834764831845f;
-        if (n + 8 < count) dst[n+8] = hi * 0.08838834764831845f;
+        if (n < count) store_score(dst, n, lo * 0.08838834764831845f);
+        if (n + 8 < count) store_score(dst, n+8, hi * 0.08838834764831845f);
     }
 }
 
@@ -363,6 +387,79 @@ __global__ void pack_queries(float* q, const __nv_bfloat16* weight,
     }
 }
 
+// A CTA completes one full query head for 32 tokens. Its FP32 projection
+// stays in shared memory until RMSNorm, RoPE and the TF32 packing are done.
+__global__ __launch_bounds__(128) void project_packed_queries(
+        const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_q,
+        const __nv_bfloat16* __restrict__ norm_weight, const float2* __restrict__ angles,
+        uint2* __restrict__ packed_q, int tq, int rows, int skip) {
+    constexpr int tile_rows = 32;
+    constexpr int warps = 4;
+    union Shared {
+        c_projection_detail::Stage<tile_rows, dim> stages[2];
+        float projected[tile_rows][dim + 4];
+    };
+    __shared__ Shared shared;
+
+    const int head = blockIdx.x;
+    const int row_start = (skip & ~15) + blockIdx.y * tile_rows;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float accumulators[2][4][4] = {};
+    c_projection_detail::accumulate_tiled(shared.stages, x, w_q, row_start, head * dim,
+                                           skip, rows, accumulators);
+    __syncthreads();
+
+    #pragma unroll
+    for (int row_fragment = 0; row_fragment < 2; ++row_fragment) {
+        #pragma unroll
+        for (int col_fragment = 0; col_fragment < 4; ++col_fragment) {
+            const int column = warp * 32 + col_fragment * 8 + (lane & 3) * 2;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int row = row_fragment * 16 + (lane >> 2) + half * 8;
+                shared.projected[row][column] = accumulators[row_fragment][col_fragment][2 * half];
+                shared.projected[row][column + 1] = accumulators[row_fragment][col_fragment][2 * half + 1];
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int local_row = warp; local_row < tile_rows; local_row += warps) {
+        const int row = row_start + local_row;
+        if (row >= rows) break;
+        float* projection = shared.projected[local_row];
+        if (row >= skip) {
+            float values[4];
+            #pragma unroll
+            for (int quarter = 0; quarter < 4; ++quarter)
+                values[quarter] = projection[quarter * 32 + lane];
+            norm_rope_store(values, norm_weight, angles + (row % tq) * 32, projection);
+            __syncwarp();
+        }
+        uint2* output = packed_q + size_t(row) * heads * dim / 2;
+        // Each head contributes four lanes to each of the 16 MMA input steps.
+        #pragma unroll
+        for (int item = lane; item < 64; item += 32) {
+            const int step = item / 4, within_head = item & 3;
+            const int channel = step * 8 + within_head;
+            output[step * 32 + head * 4 + within_head] = row >= skip
+                ? make_uint2(score_tf32(projection[channel]), score_tf32(projection[channel + 4]))
+                : make_uint2(0, 0);
+        }
+    }
+}
+
+inline bool c_project_packed_queries(const __nv_bfloat16* x, const __nv_bfloat16* w_q,
+        const __nv_bfloat16* norm_weight, const float2* angles, float* q,
+        int tq, int rows, int skip) {
+    const size_t source_addresses = reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(w_q);
+    if (rows - skip <= 256 || (source_addresses & 15)) return false;
+    const int blocks = (rows - (skip & ~15) + 31) / 32;
+    project_packed_queries<<<dim3(heads, blocks), 128>>>(x, w_q, norm_weight, angles,
+            reinterpret_cast<uint2*>(q), tq, rows, skip);
+    return true;
+}
+
 __global__ void pack_keys(const __nv_bfloat16* cached, const float* fresh,
         const __nv_bfloat16* weight, const float2* angles, uint4* packed,
         int tc, int fresh_pitch, int competitive, int stride) {
@@ -403,34 +500,42 @@ __global__ void pack_keys(const __nv_bfloat16* cached, const float* fresh,
     }
 }
 
-// A warp computes an 8-query by 32-key tile. It reuses two key fragments
-// across the eight queries and one query fragment across both key groups.
+constexpr int packed_steps = 16;
+constexpr int packed_entries = packed_steps*32;
+
+// Both scoring paths use the same packed dot products over 32 keys.
+template<int Queries>
+__device__ __forceinline__ void score_key_tile(
+    const uint2* qfrag, const uint4* kfrag, int last_query, float (&acc)[Queries][2][4]) {
+    #pragma unroll 2
+    for (int step = 0; step < packed_steps; ++step) {
+        const uint4 a0 = kfrag[step*32], a1 = kfrag[packed_entries+step*32];
+        #pragma unroll
+        for (int j = 0; j < Queries; ++j) {
+            const uint2 v = qfrag[min(last_query, j)*packed_entries + step*32];
+            score_mma(acc[j][0], a0.x, a0.y, a0.z, a0.w, v.x, v.y);
+            score_mma(acc[j][1], a1.x, a1.y, a1.z, a1.w, v.x, v.y);
+        }
+    }
+}
+
+// A warp computes an 8-query by 32-key tile.
 __global__ void packed_block_scores(const uint2* __restrict__ q,
         const uint4* __restrict__ keys, float* __restrict__ scores,
         int tq, int tc, int stride) {
-    constexpr int per_query = 16*32, per_key_group = 16*32;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int qb = blockIdx.y*16 + (warp >> 2)*8;
     const int kb = blockIdx.x*128 + (warp & 3)*32;
     const int b = blockIdx.z, last = min(qb+7, tq-1);
     const int limit = (tc + last)/4 + 1 - 32;
     if (qb >= tq || kb >= limit || limit <= 512) return;
-    const uint4* kfrag = keys + (size_t(b)*(stride/16) + kb/16)*per_key_group + lane;
-    const uint2* qfrag = q + (size_t(b)*tq + qb)*per_query + lane;
+    const uint4* kfrag = keys + (size_t(b)*(stride/16) + kb/16)*packed_entries + lane;
+    const uint2* qfrag = q + (size_t(b)*tq + qb)*packed_entries + lane;
     // The final warp tile may contain fewer than eight queries. Its padded
     // rows reuse the last valid input, and never write a score.
     const int remain = tq-1-qb;
     float acc[8][2][4] = {};
-    #pragma unroll 2
-    for (int step = 0; step < 16; ++step) {
-        const uint4 a0 = kfrag[step*32], a1 = kfrag[per_key_group+step*32];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint2 v = qfrag[min(remain, j)*per_query + step*32];
-            score_mma(acc[j][0], a0.x, a0.y, a0.z, a0.w, v.x, v.y);
-            score_mma(acc[j][1], a1.x, a1.y, a1.z, a1.w, v.x, v.y);
-        }
-    }
+    score_key_tile(qfrag, kfrag, remain, acc);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         int count = (tc + qb+j)/4 + 1 - 32;
@@ -471,6 +576,12 @@ struct Vote {
     unsigned histogram[256];
     unsigned totals[warps], maxBits;
     int digit, rank, population;
+};
+
+struct SelectionState {
+    Vote vote;
+    unsigned small[1024], fill;
+    int greater[warps], equal[warps];
 };
 
 __device__ __forceinline__ void vote(Vote& v, unsigned digit) {
@@ -527,58 +638,33 @@ __device__ __forceinline__ void store_block(int slot, int i, unsigned bits,
     }
 }
 
-template<bool Cache, SelectPass Pass = row_pass>
-__global__ void select_rows(const float* scores, int* out, int tq, int tc, int stride,
-                            int capacity, uint2* scratch) {
+template<bool Cache, SelectPass Pass, bool Staged = false>
+__device__ __forceinline__ void select_candidates(
+    const float* row, int n, int tileStart, uint2* winners, int* dst,
+    unsigned* cache, unsigned* greaterMasks, unsigned* equalMasks, SelectionState& state) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int query = blockIdx.x, p = tc + query;
-    const size_t rowId = (size_t)blockIdx.y * tq + query;
-    int* dst = out + rowId * 2176;
-    const int competitive = (p >> 2) + 1 - 32;
-    if (competitive <= 512) {
-        if constexpr (Pass != tile_pass)
-            for (int i = tid; i < 2176; i += threads) dst[i] = i <= p ? i : -1;
-        return;
-    }
-    if constexpr (Pass != tile_pass) {
-        if (tid < 128) {
-            const int token = competitive * 4 + tid;
-            dst[2048 + tid] = token <= p ? token : -1;
-        }
-    }
-    const int tileStart = Pass == tile_pass ? blockIdx.z * select_tile : 0;
-    if (tileStart >= competitive) return;
-    const int packStride = ((stride + select_tile - 1)/select_tile) * 512;
-    uint2* winners = nullptr;
-    if constexpr (Pass != row_pass)
-        winners = scratch + rowId*packStride + (Pass == tile_pass ? blockIdx.z*512 : 0);
-    const float* row = scores + rowId*stride + tileStart;
-    int n = competitive;
-    if constexpr (Pass == tile_pass) n = min(select_tile, competitive - tileStart);
-    if constexpr (Pass == merge_pass)
-        n = competitive/select_tile*512 + min(512, competitive % select_tile);
     if (n <= 512) {
         for (int i = tid; i < n; i += threads) {
             unsigned bits = 0;
-            if constexpr (Pass == tile_pass) bits = __float_as_uint(row[i]) & 0x7fffffffU;
+            if constexpr (Staged) bits = cache[i];
+            else if constexpr (Pass == tile_pass) bits = __float_as_uint(row[i]) & 0x7fffffffU;
             store_block<Pass>(i,i,bits,tileStart,winners,dst);
         }
         return;
     }
-    extern __shared__ unsigned cache[];
-    unsigned* greaterMasks = cache + capacity;
-    unsigned* equalMasks = greaterMasks + (capacity+31)/32;
-    __shared__ Vote v;
-    __shared__ unsigned small[1024], fill;
+    Vote& v = state.vote;
+    unsigned* small = state.small;
+    unsigned& fill = state.fill;
     if (!tid) { v.maxBits = 0; v.rank = 512; fill = 0; }
     v.histogram[tid] = 0;
     __syncthreads();
     unsigned largest = 0;
     for (int i = tid; i < n; i += threads) {
         unsigned bits;
-        if constexpr (Pass == merge_pass) bits = winners[i].x;
+        if constexpr (Staged) bits = cache[i];
+        else if constexpr (Pass == merge_pass) bits = winners[i].x;
         else bits = __float_as_uint(row[i]) & 0x7fffffffU;
-        if constexpr (Cache) cache[i] = bits;
+        if constexpr (Cache && !Staged) cache[i] = bits;
         largest = max(bits, largest);
     }
     #pragma unroll
@@ -642,7 +728,8 @@ __global__ void select_rows(const float* scores, int* out, int tq, int tc, int s
         greaterCount += __popc(above);
         equalCount += __popc(same);
     }
-    __shared__ int greater[warps], equal[warps];
+    int* greater = state.greater;
+    int* equal = state.equal;
     if (!lane) { greater[warp] = greaterCount; equal[warp] = equalCount; }
     __syncthreads();
     int gtBase = 0, eqBase = 0;
@@ -673,6 +760,108 @@ __global__ void select_rows(const float* scores, int* out, int tq, int tc, int s
         eqBase += __popc(same);
     }
 }
+
+template<bool Cache, SelectPass Pass = row_pass>
+__global__ void select_rows(const float* scores, int* out, int tq, int tc, int stride,
+                            int capacity, uint2* scratch) {
+    const int tid = threadIdx.x;
+    const int query = blockIdx.x, p = tc + query;
+    const size_t rowId = (size_t)blockIdx.y * tq + query;
+    const int competitive = (p >> 2) + 1 - 32;
+    int* dst = Pass == tile_pass ? nullptr : out + rowId * 2176;
+    if (competitive <= 512) {
+        if constexpr (Pass != tile_pass)
+            for (int i = tid; i < 2176; i += threads) dst[i] = i <= p ? i : -1;
+        return;
+    }
+    if constexpr (Pass != tile_pass) {
+        if (tid < 128) {
+            const int token = competitive * 4 + tid;
+            dst[2048 + tid] = token <= p ? token : -1;
+        }
+    }
+    const int tileStart = Pass == tile_pass ? blockIdx.z * select_tile : 0;
+    if (tileStart >= competitive) return;
+    const int packStride = ((stride + select_tile - 1)/select_tile) * 512;
+    uint2* winners = nullptr;
+    if constexpr (Pass != row_pass)
+        winners = scratch + rowId*packStride + (Pass == tile_pass ? blockIdx.z*512 : 0);
+    const float* row = nullptr;
+    if constexpr (Pass != merge_pass) row = scores + rowId*stride + tileStart;
+    int n = competitive;
+    if constexpr (Pass == tile_pass) n = min(select_tile, competitive - tileStart);
+    if constexpr (Pass == merge_pass)
+        n = competitive/select_tile*512 + min(512, competitive % select_tile);
+
+    extern __shared__ unsigned cache[];
+    unsigned* greaterMasks = cache + capacity;
+    unsigned* equalMasks = greaterMasks + (capacity+31)/32;
+    __shared__ SelectionState state;
+    select_candidates<Cache, Pass>(row, n, tileStart, winners, dst, cache,
+                                    greaterMasks, equalMasks, state);
+}
+
+constexpr int prefill_queries = 4;
+constexpr int prefill_masks = select_tile / 32;
+constexpr int prefill_smem = prefill_queries * indexer::packed_entries * sizeof(uint2) +
+                            (prefill_queries * select_tile + 2 * prefill_masks) * sizeof(unsigned);
+
+// Score one shard for four queries and emit only its winners. The packed
+// queries are loaded once, then reused by all eight scoring warps.
+__global__ void prefill_tile_winners(const uint2* __restrict__ q,
+                                    const uint4* __restrict__ keys,
+                                    uint2* __restrict__ winners,
+                                    int tq, int tc, int stride, int tiles) {
+    const int query0 = blockIdx.y * prefill_queries, b = blockIdx.z;
+    const int tileStart = blockIdx.x * select_tile;
+    const int queryCount = min(prefill_queries, tq - query0);
+    const int limit = (tc + query0 + queryCount - 1) / 4 + 1 - 32;
+    if (limit <= 512 || tileStart >= limit) return;
+
+    extern __shared__ uint2 storage[];
+    uint2* queries = storage;
+    unsigned* tileScores = reinterpret_cast<unsigned*>(queries + prefill_queries * indexer::packed_entries);
+    unsigned* greaterMasks = tileScores + prefill_queries * select_tile;
+    unsigned* equalMasks = greaterMasks + prefill_masks;
+    __shared__ SelectionState state;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const size_t firstRow = size_t(b) * tq + query0;
+    const uint2* querySrc = q + firstRow * indexer::packed_entries;
+    for (int i = tid; i < queryCount * indexer::packed_entries; i += threads)
+        queries[i] = querySrc[i];
+    __syncthreads();
+
+    const int tileEnd = min(tileStart + select_tile, limit);
+    for (int kb = tileStart + warp * 32; kb < tileEnd; kb += warps * 32) {
+        const uint4* kfrag = keys + (size_t(b) * (stride / 16) + kb / 16) * indexer::packed_entries + lane;
+        float acc[prefill_queries][2][4] = {};
+        indexer::score_key_tile(queries + lane, kfrag, queryCount - 1, acc);
+        #pragma unroll
+        for (int i = 0; i < prefill_queries; ++i) {
+            const int competitive = (tc + query0 + i) / 4 + 1 - 32;
+            const int count = min(select_tile, competitive - tileStart);
+            if (i < queryCount && competitive > 512 && count > 0) {
+                unsigned* row = tileScores + i * select_tile;
+                const int localKey = kb - tileStart + (lane >> 2);
+                indexer::score_write(acc[i][0], row, localKey, count);
+                indexer::score_write(acc[i][1], row, localKey + 16, count);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int i = 0; i < queryCount; ++i) {
+        const int competitive = (tc + query0 + i) / 4 + 1 - 32;
+        const int count = min(select_tile, competitive - tileStart);
+        if (competitive > 512 && count > 0) {
+            uint2* rowWinners = winners + ((firstRow + i) * tiles + blockIdx.x) * 512;
+            select_candidates<true, tile_pass, true>(nullptr, count, tileStart, rowWinners, nullptr,
+                tileScores + i * select_tile, greaterMasks, equalMasks, state);
+            __syncthreads();
+        }
+    }
+}
 } // namespace indexer_selection
 
 static bool c_tiled_select(int batch, int tq, int stride) {
@@ -680,14 +869,49 @@ static bool c_tiled_select(int batch, int tq, int stride) {
 }
 
 // Number of float-sized slots; the caller supplies an 8-byte-aligned slice.
-static size_t c_select_storage(int batch, int tq, int stride) {
+static size_t c_select_storage(int batch, int tq, int stride, bool prefill_tiles) {
     using namespace indexer_selection;
-    if (!c_tiled_select(batch,tq,stride)) return 0;
+    if (!prefill_tiles && !c_tiled_select(batch,tq,stride)) return 0;
     return size_t(batch)*tq*((stride + select_tile-1)/select_tile)*512*2;
 }
 
 static size_t c_select_smem(int capacity) {
     return sizeof(unsigned)*(capacity + 2*((capacity+31)/32));
+}
+
+static bool c_use_prefill_tile_winners(int batch, int tq, int stride) {
+    using namespace indexer_selection;
+    if (batch != 1 || tq < 1024 || stride <= select_tile || stride > 2 * select_tile) return false;
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    static thread_local int configured_device = -1;
+    static thread_local bool enabled = false;
+    if (configured_device != device) {
+        int shared_limit;
+        enabled = cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                         device) == cudaSuccess &&
+                  shared_limit >= prefill_smem + int(sizeof(SelectionState)) &&
+                  cudaFuncSetAttribute(prefill_tile_winners, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       prefill_smem) == cudaSuccess;
+        configured_device = device;
+    }
+    return enabled;
+}
+
+static void c_merge_winners(uint2* winners, int* out, int batch, int tq, int tc, int stride) {
+    using namespace indexer_selection;
+    const int tiles = (stride + select_tile - 1) / select_tile;
+    select_rows<true, merge_pass><<<dim3(tq,batch), threads, c_select_smem(tiles*512)>>>(
+        nullptr, out, tq, tc, stride, tiles*512, winners);
+}
+
+static void c_score_prefill_winners(const float* q, const float* keys, uint2* winners,
+                                    int batch, int tq, int tc, int stride) {
+    using namespace indexer_selection;
+    const int tiles = (stride + select_tile - 1) / select_tile;
+    const dim3 grid(tiles, (tq + prefill_queries - 1) / prefill_queries, batch);
+    prefill_tile_winners<<<grid, threads, prefill_smem>>>(reinterpret_cast<const uint2*>(q),
+        reinterpret_cast<const uint4*>(keys), winners, tq, tc, stride, tiles);
 }
 
 static void c_select(const float* scores, int* out, int batch, int tq, int tc, int stride,
@@ -699,8 +923,7 @@ static void c_select(const float* scores, int* out, int batch, int tq, int tc, i
         uint2* winners = reinterpret_cast<uint2*>(workspace);
         select_rows<true,tile_pass><<<dim3(tq,batch,tiles),256,c_select_smem(select_tile)>>>(
                 scores,out,tq,tc,stride,select_tile,winners);
-        select_rows<true,merge_pass><<<grid,256,c_select_smem(tiles*512)>>>(
-                scores,out,tq,tc,stride,tiles*512,winners);
+        c_merge_winners(winners,out,batch,tq,tc,stride);
     } else if (stride <= 8192) {
         select_rows<true><<<grid,256,c_select_smem(stride)>>>(
                 scores,out,tq,tc,stride,stride,nullptr);
@@ -715,15 +938,47 @@ namespace indexer {
 struct Scratch {
     float* base = nullptr;
     size_t capacity = 0;
+    int device = -1;
+    int angle_stride = -1;
+    int angle_tq = -1;
+    int angle_tc = -1;
 
     bool reserve(size_t floats) {
-        if (floats <= capacity) return true;
-        if (base) cudaFree(base);
-        capacity = 0;
-        base = nullptr;
-        if (cudaMalloc(&base, floats * sizeof(float)) != cudaSuccess) return false;
+        int current_device;
+        if (cudaGetDevice(&current_device) != cudaSuccess) return false;
+        if (device == current_device && floats <= capacity) return true;
+
+        if (base) {
+            const bool switch_device = device != current_device;
+            if (switch_device && cudaSetDevice(device) != cudaSuccess) return false;
+            const cudaError_t freed = cudaFree(base);
+            if (freed == cudaSuccess) {
+                base = nullptr;
+                capacity = 0;
+                device = -1;
+                angle_stride = -1;
+            }
+            const bool restored = !switch_device || cudaSetDevice(current_device) == cudaSuccess;
+            if (freed != cudaSuccess || !restored) return false;
+        }
+
+        float* allocation = nullptr;
+        if (cudaMalloc(&allocation, floats * sizeof(float)) != cudaSuccess) return false;
+        base = allocation;
         capacity = floats;
+        device = current_device;
         return true;
+    }
+
+    float2* prepare_angles(int stride, int tq, int tc) {
+        auto* angles = reinterpret_cast<float2*>(base);
+        if (angle_stride != stride || angle_tq != tq || angle_tc != tc) {
+            make_angles<<<(stride + tq + 7)/8, 256>>>(angles, stride, tq, tc);
+            angle_stride = stride;
+            angle_tq = tq;
+            angle_tc = tc;
+        }
+        return angles;
     }
 };
 } // namespace indexer
@@ -756,37 +1011,47 @@ extern "C" void solution(const __nv_bfloat16* hidden_new,
     const size_t cache_address = reinterpret_cast<size_t>(cached_ik) |
                                  reinterpret_cast<size_t>(k_norm_w);
     const bool cached_decode = t_q == 8 && !fresh_count && !(cache_address & 7);
+    const bool prefill_tiles = c_use_prefill_tile_winners(batch, t_q, stride);
     size_t key_floats = cached_decode ? 0 : size_t(batch)*stride*dim;
-    size_t score_floats = size_t(rows)*stride;
+    size_t score_floats = prefill_tiles ? 0 : size_t(rows)*stride;
 
     // The ABI requires contiguous INT32 output. A contiguous slice can start
     // between 16-byte boundaries, so stage vector stores only in that case.
     const size_t staged_out = (reinterpret_cast<size_t>(out) & 15) ? size_t(rows)*budget : 0;
-    const size_t winners_size = c_select_storage(batch,t_q,stride);
+    const size_t winners_size = c_select_storage(batch,t_q,stride,prefill_tiles);
     static thread_local Scratch scratch;
     if (!scratch.reserve(angle_floats + q_floats + fresh_floats + key_floats + score_floats + winners_size + staged_out))
         return;
-    float2* angles = reinterpret_cast<float2*>(scratch.base);
+    const float2* angles = scratch.prepare_angles(stride, t_q, t_c);
+    const float2* query_angles = angles + size_t(stride)*32;
     float* q = scratch.base + angle_floats;
     float* fresh = q + q_floats;
     float* keys = fresh + fresh_floats;
     float* scores = keys + key_floats;
+    float* selection_workspace = scores + score_floats;
+    int* aligned_out = staged_out ? reinterpret_cast<int*>(selection_workspace+winners_size) : out;
 
-    make_angles<<<(stride + t_q + 7)/8, 256>>>(angles, stride, t_q, t_c);
-    c_project(hidden_new + size_t(skip)*hidden, w_q, q + size_t(skip)*heads*dim,
-              rows - skip, heads*dim);
+    if (!c_project_packed_queries(hidden_new, w_q, q_norm_w, query_angles, q, t_q, rows, skip)) {
+        c_project(hidden_new + size_t(skip)*hidden, w_q, q + size_t(skip)*heads*dim,
+                   rows - skip, heads*dim);
+        c_prepare_packed_queries(q, q_norm_w, query_angles, t_q, rows, skip);
+    }
     if (fresh_count)
         c_project(hidden_new, w_k, fresh, batch*fresh_pitch, dim);
-    c_prepare_packed_queries(q, q_norm_w, angles + size_t(stride)*32, t_q, rows, skip);
-    if (cached_decode) {
-        c_score_decode(cached_ik, k_norm_w, angles, q, scores, batch, t_c, stride);
-    } else {
+    if (!cached_decode)
         c_prepare_packed_keys(cached_ik, fresh, k_norm_w, angles, keys,
                               t_c, fresh_pitch, competitive, stride, batch);
-        c_score_packed(q, keys, scores, batch, t_q, t_c, stride);
+    if (prefill_tiles) {
+        uint2* winners = reinterpret_cast<uint2*>(selection_workspace);
+        c_score_prefill_winners(q, keys, winners, batch, t_q, t_c, stride);
+        c_merge_winners(winners, aligned_out, batch, t_q, t_c, stride);
+    } else {
+        if (cached_decode)
+            c_score_decode(cached_ik, k_norm_w, angles, q, scores, batch, t_c, stride);
+        else
+            c_score_packed(q, keys, scores, batch, t_q, t_c, stride);
+        c_select(scores, aligned_out, batch, t_q, t_c, stride, selection_workspace);
     }
-    int* aligned_out = staged_out ? reinterpret_cast<int*>(scores+score_floats+winners_size) : out;
-    c_select(scores, aligned_out, batch, t_q, t_c, stride, scores+score_floats);
     if (staged_out)
         cudaMemcpyAsync(out, aligned_out, staged_out*sizeof(int), cudaMemcpyDeviceToDevice);
 }
