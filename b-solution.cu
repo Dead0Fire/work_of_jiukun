@@ -467,6 +467,12 @@ constexpr int BN = 64;
 constexpr int kWarpgroupRows = 64;
 constexpr int kWarpgroupThreads = 128;
 
+// D256 defaults to cooperative lookahead with early reuse of the K half.
+// Set 1 or 2 for dedicated copies; split readiness applies to those modes.
+constexpr int kD256ProducerWarps = 0;
+constexpr bool kD256SplitReadiness = false;
+constexpr bool kD256CooperativeLookahead = true;
+
 template<int QueryRows>
 constexpr int kBlockThreads = (QueryRows / kWarpgroupRows) * kWarpgroupThreads;
 
@@ -671,6 +677,58 @@ __device__ __forceinline__ void prefetch_kv_stage(
     cp_async_commit();
 }
 
+// Producers and consumers reach different instructions for the same stage.
+// Use the non-aligned barrier forms for their separately scheduled warps.
+template<int Participants>
+__device__ __forceinline__ void wait_stage(int id) {
+    asm volatile("barrier.sync %0, %1;" :: "r"(id), "n"(Participants) : "memory");
+}
+
+template<int Participants>
+__device__ __forceinline__ void arrive_stage(int id) {
+    asm volatile("barrier.arrive %0, %1;" :: "r"(id), "n"(Participants) : "memory");
+}
+
+// Barrier 0 is the full CTA barrier. Each of the two stages has separate
+// K/joint and V publication barriers for each consumer warpgroup.
+__device__ __forceinline__ int ready_barrier(int stage, int half, int group) {
+    return 1 + stage * 4 + half * 2 + group;
+}
+
+__device__ __forceinline__ int released_barrier(int stage) {
+    return 9 + stage;
+}
+
+template<int D_TILES, int ProducerThreads, bool SeparateReady>
+__device__ __forceinline__ void produce_kv(
+    unsigned char* smem, const Bf16* k, const Bf16* v,
+    int ks, int lk, int num_kv_blocks, int kv_head, int hkv, int tid) {
+    constexpr int half_bytes = D_TILES * BN * 128;
+    constexpr int ready_threads = kWarpgroupThreads + ProducerThreads;
+    constexpr int release_threads = 2 * kWarpgroupThreads + ProducerThreads;
+
+    for (int tile = 0; tile < num_kv_blocks; ++tile) {
+        const int stage = tile & 1;
+        if (tile >= 2)
+            wait_stage<release_threads>(released_barrier(stage));
+
+        unsigned char* key_stage = smem + stage * 2 * half_bytes;
+        prefetch_kv_stage<D_TILES, ProducerThreads, SeparateReady>(
+            key_stage, key_stage + half_bytes, k, v, ks, lk, tile * BN, kv_head, hkv, tid);
+        cp_async_wait<SeparateReady ? 1 : 0>();
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        arrive_stage<ready_threads>(ready_barrier(stage, 0, 0));
+        arrive_stage<ready_threads>(ready_barrier(stage, 0, 1));
+
+        if constexpr (SeparateReady) {
+            cp_async_wait<0>();
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            arrive_stage<ready_threads>(ready_barrier(stage, 1, 0));
+            arrive_stage<ready_threads>(ready_barrier(stage, 1, 1));
+        }
+    }
+}
+
 // Each warp scores 16 query rows against all eight sink keys.
 template<int D_TILES, int QueryRows>
 __device__ __forceinline__ void score_sink_keys(
@@ -703,8 +761,9 @@ __device__ __forceinline__ void score_sink_keys(
     }
 }
 
-template<int D_TILES, int NUM_KV_STAGES, int QueryRows>
-__global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
+template<int D_TILES, int NUM_KV_STAGES, int QueryRows, int ProducerWarps,
+         bool SeparateReady, bool EnableScoreLookahead>
+__global__ void __launch_bounds__(kBlockThreads<QueryRows> + ProducerWarps * kWarpSize, 1) long_attention(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v,
@@ -717,7 +776,15 @@ __global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
     int hq,
     int hkv) {
     constexpr int D = D_TILES * 64;
-    constexpr int block_threads = kBlockThreads<QueryRows>;
+    constexpr bool dedicated_producer = ProducerWarps != 0;
+    static_assert(ProducerWarps >= 0 && ProducerWarps <= 2, "Use zero, one or two producer warps");
+    static_assert(!dedicated_producer || (D_TILES == 4 && QueryRows == 128 && NUM_KV_STAGES == 2),
+                  "Dedicated copies use the two-group D256 path");
+    static_assert(!SeparateReady || dedicated_producer, "Split readiness requires dedicated copies");
+    constexpr int consumer_threads = kBlockThreads<QueryRows>;
+    constexpr int producer_threads = ProducerWarps * kWarpSize;
+    constexpr int block_threads = consumer_threads + producer_threads;
+    constexpr int ready_threads = kWarpgroupThreads + producer_threads;
     constexpr int Q_BYTES = D_TILES * QueryRows * 128;
     constexpr int KV_HALF_BYTES = D_TILES * BN * 128;
     constexpr int KV_STAGE_BYTES = 2 * KV_HALF_BYTES;
@@ -729,6 +796,7 @@ __global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
     unsigned char* smem_kv_base = smem_q + Q_BYTES;
 
     const int tid = threadIdx.x;
+    const bool is_consumer = !dedicated_producer || tid < consumer_threads;
     const int wg_id = tid / kWarpgroupThreads;
     const int tid_in_wg = tid % kWarpgroupThreads;
     const int warp_in_wg = tid_in_wg >> 5;    // 0..3
@@ -763,7 +831,8 @@ __global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
         const int causal_offset = lk - lq; // j <= i + (lk - lq)
 
         // Temporarily stage the sink keys in the same buffer reused by the KV pipeline.
-        load_q_tile<D_TILES, QueryRows>(smem_q, q, qs, lq, q_start, h_q, hq, tid);
+        if (is_consumer)
+            load_q_tile<D_TILES, QueryRows>(smem_q, q, qs, lq, q_start, h_q, hq, tid);
 
         // Load 8 * D BF16 sink keys (1KB / 2KB / 4KB) into smem_kv_base (contiguous)
         constexpr int total_sink_16b = kSinkCount * D / 8;
@@ -776,30 +845,25 @@ __global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
         cp_async_wait<0>();
         __syncthreads();
 
-        // Seed online softmax with the eight zero-value sink tokens.
-        const __nv_bfloat16* smem_sink = reinterpret_cast<const __nv_bfloat16*>(smem_kv_base);
-        float sink_scores[4] = {};
-        score_sink_keys<D_TILES, QueryRows>(smem_q, smem_sink, row0_local - group_in_warp,
-                                           lane_id, sink_scores);
-        const float s00 = sink_scores[0] * scale_log2;
-        const float s01 = sink_scores[1] * scale_log2;
-        const float s10 = sink_scores[2] * scale_log2;
-        const float s11 = sink_scores[3] * scale_log2;
-        float m0 = problem_b::row_maximum(fmaxf(s00, s01));
-        float m1 = problem_b::row_maximum(fmaxf(s10, s11));
-        float l0 = problem_b::row_sum(exp2f(s00 - m0) + exp2f(s01 - m0));
-        float l1 = problem_b::row_sum(exp2f(s10 - m1) + exp2f(s11 - m1));
+        float m0, m1, l0, l1;
+        if (is_consumer) {
+            // Seed online softmax with the eight zero-value sink tokens.
+            const __nv_bfloat16* smem_sink = reinterpret_cast<const __nv_bfloat16*>(smem_kv_base);
+            float sink_scores[4] = {};
+            score_sink_keys<D_TILES, QueryRows>(smem_q, smem_sink, row0_local - group_in_warp,
+                                               lane_id, sink_scores);
+            const float s00 = sink_scores[0] * scale_log2;
+            const float s01 = sink_scores[1] * scale_log2;
+            const float s10 = sink_scores[2] * scale_log2;
+            const float s11 = sink_scores[3] * scale_log2;
+            m0 = problem_b::row_maximum(fmaxf(s00, s01));
+            m1 = problem_b::row_maximum(fmaxf(s10, s11));
+            l0 = problem_b::row_sum(exp2f(s00 - m0) + exp2f(s01 - m0));
+            l1 = problem_b::row_sum(exp2f(s10 - m1) + exp2f(s11 - m1));
+        }
 
         // Ensure all threads finished reading smem_sink before reusing smem_kv_base for KV pipeline
         __syncthreads();
-
-        // Zero O accumulators (sink value == 0)
-        float o_acc[D_TILES][32];
-        #pragma unroll
-        for (int dt = 0; dt < D_TILES; ++dt) {
-            #pragma unroll
-            for (int r = 0; r < 32; ++r) o_acc[dt][r] = 0.0f;
-        }
 
         // Compute visible KV range for this Q-tile (right-bottom aligned causal mask)
         const int max_q_in_tile = min(q_start + QueryRows, lq) - 1;
@@ -807,282 +871,341 @@ __global__ void __launch_bounds__(kBlockThreads<QueryRows>, 1) long_attention(
         const int max_k_len = (max_k_inclusive >= 0) ? min(lk, max_k_inclusive + 1) : 0;
         const int num_kv_blocks = (max_k_len + BN - 1) / BN;
 
-        if (num_kv_blocks > 0) {
-            constexpr bool kScoreLookahead = D_TILES == 4 && NUM_KV_STAGES == 2;
-            // Prologue: prefetch first (NUM_KV_STAGES - 1) KV blocks
+        if (!is_consumer) {
+            if constexpr (dedicated_producer) {
+                produce_kv<D_TILES, producer_threads, SeparateReady>(
+                    smem_kv_base, k, v, ks, lk, num_kv_blocks, h_kv, hkv,
+                    tid - consumer_threads);
+            }
+        } else {
+            // Zero O accumulators (sink value == 0)
+            float o_acc[D_TILES][32];
             #pragma unroll
-            for (int s = 0; s < NUM_KV_STAGES - 1; ++s) {
-                if (s < num_kv_blocks) {
-                    unsigned char* stage_ptr = smem_kv_base + s * KV_STAGE_BYTES;
-                    prefetch_kv_stage<D_TILES, block_threads, kScoreLookahead>(
-                        stage_ptr, stage_ptr + KV_HALF_BYTES,
-                        k, v, ks, lk, s * BN, h_kv, hkv, tid);
-                } else {
-                    cp_async_commit();
-                }
+            for (int dt = 0; dt < D_TILES; ++dt) {
+                #pragma unroll
+                for (int r = 0; r < 32; ++r) o_acc[dt][r] = 0.0f;
             }
 
-            const unsigned smem_q_u32 =
-                shared_address(smem_q) + static_cast<unsigned>(wg_id * kWarpgroupRows * 128);
-            const int q_row0_abs = q_start + row0_local;
-            const int q_row1_abs = q_start + row1_local;
-            const int first_group_query = q_start + wg_id * kWarpgroupRows;
-            const int last_group_query = min(first_group_query + kWarpgroupRows, lq) - 1;
-            const int last_group_key = last_group_query + causal_offset;
-            float s_acc[32];
-
-            for (int kv_idx = 0; kv_idx < num_kv_blocks; ++kv_idx) {
-                const int s_read = kv_idx % NUM_KV_STAGES;
-                const int s_write = (kv_idx + NUM_KV_STAGES - 1) % NUM_KV_STAGES;
-                const int k_start = kv_idx * BN;
-                const bool use_saved_scores = kScoreLookahead && kv_idx > 0;
-
-                if (!use_saved_scores) {
-                    // The first QK needs K; the newest group can still be filling V.
-                    cp_async_wait<kScoreLookahead ? 1 : NUM_KV_STAGES - 2>();
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                    __syncthreads();
-                }
-
-                const int next_kv = kv_idx + NUM_KV_STAGES - 1;
-                const bool has_next = next_kv < num_kv_blocks;
-                unsigned char* write_stage = smem_kv_base + s_write * KV_STAGE_BYTES;
-                if (has_next) {
-                    prefetch_kv_stage<D_TILES, block_threads, kScoreLookahead>(
-                        write_stage, write_stage + KV_HALF_BYTES,
-                        k, v, ks, lk, next_kv * BN, h_kv, hkv, tid);
-                } else if (!kScoreLookahead) {
-                    // The three-stage FIFO needs an empty group when the tail
-                    // has no more copies, so wait_group<1> drains the current tile.
-                    cp_async_commit();
-                }
-
-                unsigned char* read_stage = smem_kv_base + s_read * KV_STAGE_BYTES;
-                const bool group_has_keys = first_group_query < lq && k_start <= last_group_key;
-                const bool next_group_has_keys = kScoreLookahead && has_next &&
-                    group_has_keys && next_kv * BN <= last_group_key;
-                float m0_new = m0, m1_new = m1;
-                if (group_has_keys) {
-                    if (!use_saved_scores) {
-                        issue_qk<D_TILES, QueryRows>(smem_q_u32, shared_address(read_stage), s_acc);
-                        wgmma_wait<0>();
-                        fence_fp32_fragment(s_acc);
-                    }
-
-                    // Keep online softmax statistics and probabilities in registers.
-                    const bool need_mask = k_start + BN > lk ||
-                                           k_start + BN - 1 > first_group_query + causal_offset;
-
-                    float m0_blk = negative_infinity;
-                    float m1_blk = negative_infinity;
-
-                    if (need_mask) {
-                        const int max_k0 = min(lk - 1, q_row0_abs + causal_offset);
-                        const int max_k1 = min(lk - 1, q_row1_abs + causal_offset);
-                        #pragma unroll
-                        for (int c = 0; c < 8; ++c) {
-                            const int col0 = k_start + c * 8 + col_pair;
-                            const int col1 = col0 + 1;
-
-                            float v00 = (col0 <= max_k0) ? (s_acc[4 * c + 0] * scale_log2) : negative_infinity;
-                            float v01 = (col1 <= max_k0) ? (s_acc[4 * c + 1] * scale_log2) : negative_infinity;
-                            float v10 = (col0 <= max_k1) ? (s_acc[4 * c + 2] * scale_log2) : negative_infinity;
-                            float v11 = (col1 <= max_k1) ? (s_acc[4 * c + 3] * scale_log2) : negative_infinity;
-
-                            s_acc[4 * c + 0] = v00;
-                            s_acc[4 * c + 1] = v01;
-                            s_acc[4 * c + 2] = v10;
-                            s_acc[4 * c + 3] = v11;
-
-                            m0_blk = fmaxf(m0_blk, fmaxf(v00, v01));
-                            m1_blk = fmaxf(m1_blk, fmaxf(v10, v11));
+            if (num_kv_blocks > 0) {
+                constexpr bool kScoreLookahead = EnableScoreLookahead && !dedicated_producer &&
+                    D_TILES == 4 && NUM_KV_STAGES == 2;
+                if constexpr (!dedicated_producer) {
+                    // Prologue: prefetch first (NUM_KV_STAGES - 1) KV blocks
+                    #pragma unroll
+                    for (int s = 0; s < NUM_KV_STAGES - 1; ++s) {
+                        if (s < num_kv_blocks) {
+                            unsigned char* stage_ptr = smem_kv_base + s * KV_STAGE_BYTES;
+                            prefetch_kv_stage<D_TILES, block_threads, kScoreLookahead>(
+                                stage_ptr, stage_ptr + KV_HALF_BYTES,
+                                k, v, ks, lk, s * BN, h_kv, hkv, tid);
+                        } else {
+                            cp_async_commit();
                         }
+                    }
+                }
+
+                const unsigned smem_q_u32 =
+                    shared_address(smem_q) + static_cast<unsigned>(wg_id * kWarpgroupRows * 128);
+                const int q_row0_abs = q_start + row0_local;
+                const int q_row1_abs = q_start + row1_local;
+                const int first_group_query = q_start + wg_id * kWarpgroupRows;
+                const int last_group_query = min(first_group_query + kWarpgroupRows, lq) - 1;
+                const int last_group_key = last_group_query + causal_offset;
+                float s_acc[32];
+
+                for (int kv_idx = 0; kv_idx < num_kv_blocks; ++kv_idx) {
+                    const int s_read = kv_idx % NUM_KV_STAGES;
+                    const int s_write = (kv_idx + NUM_KV_STAGES - 1) % NUM_KV_STAGES;
+                    const int k_start = kv_idx * BN;
+                    const bool use_saved_scores = kScoreLookahead && kv_idx > 0;
+
+                    const int next_kv = kv_idx + NUM_KV_STAGES - 1;
+                    const bool has_next = next_kv < num_kv_blocks;
+                    unsigned char* write_stage = smem_kv_base + s_write * KV_STAGE_BYTES;
+                    if constexpr (dedicated_producer) {
+                        wait_stage<ready_threads>(ready_barrier(s_read, 0, wg_id));
                     } else {
-                        #pragma unroll
-                        for (int c = 0; c < 8; ++c) {
-                            float v00 = s_acc[4 * c + 0] * scale_log2;
-                            float v01 = s_acc[4 * c + 1] * scale_log2;
-                            float v10 = s_acc[4 * c + 2] * scale_log2;
-                            float v11 = s_acc[4 * c + 3] * scale_log2;
+                        if (!use_saved_scores) {
+                            // The first QK needs K; the newest group can still be filling V.
+                            cp_async_wait<kScoreLookahead ? 1 : NUM_KV_STAGES - 2>();
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                            __syncthreads();
+                        }
 
-                            s_acc[4 * c + 0] = v00;
-                            s_acc[4 * c + 1] = v01;
-                            s_acc[4 * c + 2] = v10;
-                            s_acc[4 * c + 3] = v11;
-
-                            m0_blk = fmaxf(m0_blk, fmaxf(v00, v01));
-                            m1_blk = fmaxf(m1_blk, fmaxf(v10, v11));
+                        if (has_next) {
+                            if constexpr (kScoreLookahead) {
+                                // After the first tile, the previous iteration
+                                // already queued this K into the freed half.
+                                if (!use_saved_scores) {
+                                    load_kv_stage<D_TILES, block_threads, true, false>(
+                                        write_stage, write_stage + KV_HALF_BYTES,
+                                        k, v, ks, lk, next_kv * BN, h_kv, hkv, tid);
+                                    cp_async_commit();
+                                }
+                                load_kv_stage<D_TILES, block_threads, false, true>(
+                                    write_stage, write_stage + KV_HALF_BYTES,
+                                    k, v, ks, lk, next_kv * BN, h_kv, hkv, tid);
+                                cp_async_commit();
+                            } else {
+                                prefetch_kv_stage<D_TILES, block_threads, false>(
+                                    write_stage, write_stage + KV_HALF_BYTES,
+                                    k, v, ks, lk, next_kv * BN, h_kv, hkv, tid);
+                            }
+                        } else if (NUM_KV_STAGES > 2) {
+                            // The three-stage FIFO needs an empty group when the tail
+                            // has no more copies, so wait_group<1> drains the current tile.
+                            cp_async_commit();
                         }
                     }
 
-                    // 4-thread butterfly max reduction
-                    m0_blk = fmaxf(m0_blk, __shfl_xor_sync(0xffffffffu, m0_blk, 1));
-                    m0_blk = fmaxf(m0_blk, __shfl_xor_sync(0xffffffffu, m0_blk, 2));
-                    m1_blk = fmaxf(m1_blk, __shfl_xor_sync(0xffffffffu, m1_blk, 1));
-                    m1_blk = fmaxf(m1_blk, __shfl_xor_sync(0xffffffffu, m1_blk, 2));
+                    unsigned char* read_stage = smem_kv_base + s_read * KV_STAGE_BYTES;
+                    const bool group_has_keys = first_group_query < lq && k_start <= last_group_key;
+                    const bool next_group_has_keys = kScoreLookahead && has_next &&
+                        group_has_keys && next_kv * BN <= last_group_key;
+                    float m0_new = m0, m1_new = m1;
+                    if (group_has_keys) {
+                        if (!use_saved_scores) {
+                            issue_qk<D_TILES, QueryRows>(smem_q_u32, shared_address(read_stage), s_acc);
+                            wgmma_wait<0>();
+                            fence_fp32_fragment(s_acc);
+                        }
 
-                    m0_new = fmaxf(m0, m0_blk);
-                    m1_new = fmaxf(m1, m1_blk);
-                }
+                        // Keep online softmax statistics and probabilities in registers.
+                        const bool need_mask = k_start + BN > lk ||
+                                               k_start + BN - 1 > first_group_query + causal_offset;
 
-                float next_scores[32];
-                if constexpr (kScoreLookahead) {
-                    // Current V and next K are older than the next V group.
-                    // At the tail, drain the only remaining V before PV.
-                    if (has_next) cp_async_wait<1>();
-                    else cp_async_wait<0>();
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                    __syncthreads();
-                    if (next_group_has_keys)
-                        issue_qk<D_TILES, QueryRows>(smem_q_u32, shared_address(write_stage), next_scores);
-                }
+                        float m0_blk = negative_infinity;
+                        float m1_blk = negative_infinity;
 
-                if (group_has_keys) {
-                    const float alpha0 = exp2f(m0 - m0_new);
-                    const float alpha1 = exp2f(m1 - m1_new);
-                    if (__any_sync(0xffffffffu, alpha0 != 1.0f || alpha1 != 1.0f)) {
-                        #pragma unroll
-                        for (int dt = 0; dt < D_TILES; ++dt) {
+                        if (need_mask) {
+                            const int max_k0 = min(lk - 1, q_row0_abs + causal_offset);
+                            const int max_k1 = min(lk - 1, q_row1_abs + causal_offset);
                             #pragma unroll
                             for (int c = 0; c < 8; ++c) {
-                                o_acc[dt][4 * c + 0] *= alpha0;
-                                o_acc[dt][4 * c + 1] *= alpha0;
-                                o_acc[dt][4 * c + 2] *= alpha1;
-                                o_acc[dt][4 * c + 3] *= alpha1;
+                                const int col0 = k_start + c * 8 + col_pair;
+                                const int col1 = col0 + 1;
+
+                                float v00 = (col0 <= max_k0) ? (s_acc[4 * c + 0] * scale_log2) : negative_infinity;
+                                float v01 = (col1 <= max_k0) ? (s_acc[4 * c + 1] * scale_log2) : negative_infinity;
+                                float v10 = (col0 <= max_k1) ? (s_acc[4 * c + 2] * scale_log2) : negative_infinity;
+                                float v11 = (col1 <= max_k1) ? (s_acc[4 * c + 3] * scale_log2) : negative_infinity;
+
+                                s_acc[4 * c + 0] = v00;
+                                s_acc[4 * c + 1] = v01;
+                                s_acc[4 * c + 2] = v10;
+                                s_acc[4 * c + 3] = v11;
+
+                                m0_blk = fmaxf(m0_blk, fmaxf(v00, v01));
+                                m1_blk = fmaxf(m1_blk, fmaxf(v10, v11));
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int c = 0; c < 8; ++c) {
+                                float v00 = s_acc[4 * c + 0] * scale_log2;
+                                float v01 = s_acc[4 * c + 1] * scale_log2;
+                                float v10 = s_acc[4 * c + 2] * scale_log2;
+                                float v11 = s_acc[4 * c + 3] * scale_log2;
+
+                                s_acc[4 * c + 0] = v00;
+                                s_acc[4 * c + 1] = v01;
+                                s_acc[4 * c + 2] = v10;
+                                s_acc[4 * c + 3] = v11;
+
+                                m0_blk = fmaxf(m0_blk, fmaxf(v00, v01));
+                                m1_blk = fmaxf(m1_blk, fmaxf(v10, v11));
                             }
                         }
+
+                        // 4-thread butterfly max reduction
+                        m0_blk = fmaxf(m0_blk, __shfl_xor_sync(0xffffffffu, m0_blk, 1));
+                        m0_blk = fmaxf(m0_blk, __shfl_xor_sync(0xffffffffu, m0_blk, 2));
+                        m1_blk = fmaxf(m1_blk, __shfl_xor_sync(0xffffffffu, m1_blk, 1));
+                        m1_blk = fmaxf(m1_blk, __shfl_xor_sync(0xffffffffu, m1_blk, 2));
+
+                        m0_new = fmaxf(m0, m0_blk);
+                        m1_new = fmaxf(m1, m1_blk);
                     }
 
-                    // Pack exp2(S - m_new) into the RS WGMMA A operand.
-                    float l0_blk = 0.0f;
-                    float l1_blk = 0.0f;
-                    unsigned p_reg[16]; // 4 k-steps * 4 unsigned (a0, a1, a2, a3)
+                    float next_scores[32];
+                    if constexpr (kScoreLookahead) {
+                        // Current V and next K are older than the next V group.
+                        // At the tail, drain the only remaining V before PV.
+                        if (has_next) cp_async_wait<1>();
+                        else cp_async_wait<0>();
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncthreads();
+                        if (next_group_has_keys)
+                            issue_qk<D_TILES, QueryRows>(smem_q_u32, shared_address(write_stage), next_scores);
 
-                    #pragma unroll
-                    for (int ks_step = 0; ks_step < 4; ++ks_step) {
-                        const int c0 = ks_step * 2;
-                        const int c1 = c0 + 1;
-
-                        float p00 = exp2f(s_acc[4 * c0 + 0] - m0_new);
-                        float p01 = exp2f(s_acc[4 * c0 + 1] - m0_new);
-                        float p10 = exp2f(s_acc[4 * c0 + 2] - m1_new);
-                        float p11 = exp2f(s_acc[4 * c0 + 3] - m1_new);
-
-                        float p02 = exp2f(s_acc[4 * c1 + 0] - m0_new);
-                        float p03 = exp2f(s_acc[4 * c1 + 1] - m0_new);
-                        float p12 = exp2f(s_acc[4 * c1 + 2] - m1_new);
-                        float p13 = exp2f(s_acc[4 * c1 + 3] - m1_new);
-
-                        l0_blk += (p00 + p01) + (p02 + p03);
-                        l1_blk += (p10 + p11) + (p12 + p13);
-
-                        __nv_bfloat162 a0 = __floats2bfloat162_rn(p00, p01);
-                        __nv_bfloat162 a1 = __floats2bfloat162_rn(p10, p11);
-                        __nv_bfloat162 a2 = __floats2bfloat162_rn(p02, p03);
-                        __nv_bfloat162 a3 = __floats2bfloat162_rn(p12, p13);
-
-                        p_reg[ks_step * 4 + 0] = *reinterpret_cast<unsigned*>(&a0);
-                        p_reg[ks_step * 4 + 1] = *reinterpret_cast<unsigned*>(&a1);
-                        p_reg[ks_step * 4 + 2] = *reinterpret_cast<unsigned*>(&a2);
-                        p_reg[ks_step * 4 + 3] = *reinterpret_cast<unsigned*>(&a3);
-                    }
-
-                    l0_blk += __shfl_xor_sync(0xffffffffu, l0_blk, 1);
-                    l0_blk += __shfl_xor_sync(0xffffffffu, l0_blk, 2);
-                    l1_blk += __shfl_xor_sync(0xffffffffu, l1_blk, 1);
-                    l1_blk += __shfl_xor_sync(0xffffffffu, l1_blk, 2);
-
-                    l0 = l0 * alpha0 + l0_blk;
-                    l1 = l1 * alpha1 + l1_blk;
-                    m0 = m0_new;
-                    m1 = m1_new;
-
-                    const unsigned smem_v_u32 = shared_address(read_stage + KV_HALF_BYTES);
-                    #pragma unroll
-                    for (int dt = 0; dt < D_TILES; ++dt)
-                        fence_fp32_fragment(o_acc[dt]);
-                    #pragma unroll
-                    for (int fragment = 0; fragment < 16; ++fragment)
-                        asm volatile("" : "+r"(p_reg[fragment]) :: "memory");
-                    // --- GEMM 2: O[64, D] += P_reg[64, 64] @ V_smem[64, D] (RS-mode WGMMA) ---
-                    wgmma_fence();
-                    #pragma unroll
-                    for (int dt = 0; dt < D_TILES; ++dt) {
-                        const unsigned v_dt_base = smem_v_u32 + static_cast<unsigned>(dt * BN * 128);
-                        #pragma unroll
-                        for (int ks_step = 0; ks_step < 4; ++ks_step) {
-                            wgmma_m64n64k16_rs_transb(
-                                o_acc[dt],
-                                p_reg[ks_step * 4 + 0],
-                                p_reg[ks_step * 4 + 1],
-                                p_reg[ks_step * 4 + 2],
-                                p_reg[ks_step * 4 + 3],
-                                make_wgmma_desc_sw128(v_dt_base + ks_step * 2048u));
+                        // QK no longer reads this K half. Leave the current V
+                        // alone until PV finishes and the CTA retires the tile.
+                        const int future_kv = kv_idx + 2;
+                        if (future_kv < num_kv_blocks) {
+                            load_kv_stage<D_TILES, block_threads, true, false>(
+                                read_stage, read_stage + KV_HALF_BYTES,
+                                k, v, ks, lk, future_kv * BN, h_kv, hkv, tid);
+                            cp_async_commit();
                         }
                     }
-                    wgmma_commit();
-                    wgmma_wait<0>();
-                    #pragma unroll
-                    for (int dt = 0; dt < D_TILES; ++dt)
-                        fence_fp32_fragment(o_acc[dt]);
-                    if (next_group_has_keys) {
-                        // Keep the two fragments scalarizable; dynamic indexing
-                        // of a combined score array could force local memory.
-                        fence_fp32_fragment(next_scores);
+
+                    unsigned p_reg[16];
+                    if (group_has_keys) {
+                        const float alpha0 = exp2f(m0 - m0_new);
+                        const float alpha1 = exp2f(m1 - m1_new);
+                        if (__any_sync(0xffffffffu, alpha0 != 1.0f || alpha1 != 1.0f)) {
+                            #pragma unroll
+                            for (int dt = 0; dt < D_TILES; ++dt) {
+                                #pragma unroll
+                                for (int c = 0; c < 8; ++c) {
+                                    o_acc[dt][4 * c + 0] *= alpha0;
+                                    o_acc[dt][4 * c + 1] *= alpha0;
+                                    o_acc[dt][4 * c + 2] *= alpha1;
+                                    o_acc[dt][4 * c + 3] *= alpha1;
+                                }
+                            }
+                        }
+
+                        // Pack exp2(S - m_new) into the RS WGMMA A operand.
+                        float l0_blk = 0.0f;
+                        float l1_blk = 0.0f;
+
                         #pragma unroll
-                        for (int r = 0; r < 32; ++r)
-                            s_acc[r] = next_scores[r];
+                        for (int ks_step = 0; ks_step < 4; ++ks_step) {
+                            const int c0 = ks_step * 2;
+                            const int c1 = c0 + 1;
+
+                            float p00 = exp2f(s_acc[4 * c0 + 0] - m0_new);
+                            float p01 = exp2f(s_acc[4 * c0 + 1] - m0_new);
+                            float p10 = exp2f(s_acc[4 * c0 + 2] - m1_new);
+                            float p11 = exp2f(s_acc[4 * c0 + 3] - m1_new);
+
+                            float p02 = exp2f(s_acc[4 * c1 + 0] - m0_new);
+                            float p03 = exp2f(s_acc[4 * c1 + 1] - m0_new);
+                            float p12 = exp2f(s_acc[4 * c1 + 2] - m1_new);
+                            float p13 = exp2f(s_acc[4 * c1 + 3] - m1_new);
+
+                            l0_blk += (p00 + p01) + (p02 + p03);
+                            l1_blk += (p10 + p11) + (p12 + p13);
+
+                            __nv_bfloat162 a0 = __floats2bfloat162_rn(p00, p01);
+                            __nv_bfloat162 a1 = __floats2bfloat162_rn(p10, p11);
+                            __nv_bfloat162 a2 = __floats2bfloat162_rn(p02, p03);
+                            __nv_bfloat162 a3 = __floats2bfloat162_rn(p12, p13);
+
+                            p_reg[ks_step * 4 + 0] = *reinterpret_cast<unsigned*>(&a0);
+                            p_reg[ks_step * 4 + 1] = *reinterpret_cast<unsigned*>(&a1);
+                            p_reg[ks_step * 4 + 2] = *reinterpret_cast<unsigned*>(&a2);
+                            p_reg[ks_step * 4 + 3] = *reinterpret_cast<unsigned*>(&a3);
+                        }
+
+                        l0_blk += __shfl_xor_sync(0xffffffffu, l0_blk, 1);
+                        l0_blk += __shfl_xor_sync(0xffffffffu, l0_blk, 2);
+                        l1_blk += __shfl_xor_sync(0xffffffffu, l1_blk, 1);
+                        l1_blk += __shfl_xor_sync(0xffffffffu, l1_blk, 2);
+
+                        l0 = l0 * alpha0 + l0_blk;
+                        l1 = l1 * alpha1 + l1_blk;
+                        m0 = m0_new;
+                        m1 = m1_new;
+                    }
+
+                    if constexpr (SeparateReady)
+                        wait_stage<ready_threads>(ready_barrier(s_read, 1, wg_id));
+
+                    if (group_has_keys) {
+                        const unsigned smem_v_u32 = shared_address(read_stage + KV_HALF_BYTES);
+                        #pragma unroll
+                        for (int dt = 0; dt < D_TILES; ++dt)
+                            fence_fp32_fragment(o_acc[dt]);
+                        #pragma unroll
+                        for (int fragment = 0; fragment < 16; ++fragment)
+                            asm volatile("" : "+r"(p_reg[fragment]) :: "memory");
+                        // --- GEMM 2: O[64, D] += P_reg[64, 64] @ V_smem[64, D] (RS-mode WGMMA) ---
+                        wgmma_fence();
+                        #pragma unroll
+                        for (int dt = 0; dt < D_TILES; ++dt) {
+                            const unsigned v_dt_base = smem_v_u32 + static_cast<unsigned>(dt * BN * 128);
+                            #pragma unroll
+                            for (int ks_step = 0; ks_step < 4; ++ks_step) {
+                                wgmma_m64n64k16_rs_transb(
+                                    o_acc[dt],
+                                    p_reg[ks_step * 4 + 0],
+                                    p_reg[ks_step * 4 + 1],
+                                    p_reg[ks_step * 4 + 2],
+                                    p_reg[ks_step * 4 + 3],
+                                    make_wgmma_desc_sw128(v_dt_base + ks_step * 2048u));
+                            }
+                        }
+                        wgmma_commit();
+                        wgmma_wait<0>();
+                        #pragma unroll
+                        for (int dt = 0; dt < D_TILES; ++dt)
+                            fence_fp32_fragment(o_acc[dt]);
+                        if (next_group_has_keys) {
+                            // Keep the two fragments scalarizable; dynamic indexing
+                            // of a combined score array could force local memory.
+                            fence_fp32_fragment(next_scores);
+                            #pragma unroll
+                            for (int r = 0; r < 32; ++r)
+                                s_acc[r] = next_scores[r];
+                        }
+                    }
+                    if constexpr (dedicated_producer) {
+                        if (kv_idx + 2 < num_kv_blocks)
+                            arrive_stage<block_threads>(released_barrier(s_read));
+                    } else {
+                        __syncthreads();
                     }
                 }
-                __syncthreads();
+
+                if constexpr (!dedicated_producer)
+                    cp_async_wait<0>();
             }
 
-            cp_async_wait<0>();
-        }
+            // Step 3: Normalize & Write out [total_q, Hq, D] (BF16) and lse [Hq, total_q] (FP32)
+            const int q0_local = q_start + row0_local;
+            const int q1_local = q_start + row1_local;
+            const float inv_l0 = 1.0f / l0;
+            const float inv_l1 = 1.0f / l1;
 
-        // Step 3: Normalize & Write out [total_q, Hq, D] (BF16) and lse [Hq, total_q] (FP32)
-        const int q0_local = q_start + row0_local;
-        const int q1_local = q_start + row1_local;
-        const float inv_l0 = 1.0f / l0;
-        const float inv_l1 = 1.0f / l1;
-
-        if (q0_local < lq) {
-            const int g_q0 = qs + q0_local;
-            const long long out_row0 = (static_cast<long long>(g_q0) * hq + h_q) * D;
-            #pragma unroll
-            for (int dt = 0; dt < D_TILES; ++dt) {
+            if (q0_local < lq) {
+                const int g_q0 = qs + q0_local;
+                const long long out_row0 = (static_cast<long long>(g_q0) * hq + h_q) * D;
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    __nv_bfloat162 o2 = __floats2bfloat162_rn(
-                        o_acc[dt][4 * c + 0] * inv_l0,
-                        o_acc[dt][4 * c + 1] * inv_l0);
-                    st_global_cs_u32(
-                        out + out_row0 + dt * 64 + c * 8 + col_pair,
-                        *reinterpret_cast<unsigned*>(&o2));
+                for (int dt = 0; dt < D_TILES; ++dt) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        __nv_bfloat162 o2 = __floats2bfloat162_rn(
+                            o_acc[dt][4 * c + 0] * inv_l0,
+                            o_acc[dt][4 * c + 1] * inv_l0);
+                        st_global_cs_u32(
+                            out + out_row0 + dt * 64 + c * 8 + col_pair,
+                            *reinterpret_cast<unsigned*>(&o2));
+                    }
+                }
+                if (t_in_group == 0) {
+                    lse[static_cast<long long>(h_q) * total_q + g_q0] = m0 * kLn2 + logf(l0);
                 }
             }
-            if (t_in_group == 0) {
-                lse[static_cast<long long>(h_q) * total_q + g_q0] = m0 * kLn2 + logf(l0);
-            }
-        }
 
-        if (q1_local < lq) {
-            const int g_q1 = qs + q1_local;
-            const long long out_row1 = (static_cast<long long>(g_q1) * hq + h_q) * D;
-            #pragma unroll
-            for (int dt = 0; dt < D_TILES; ++dt) {
+            if (q1_local < lq) {
+                const int g_q1 = qs + q1_local;
+                const long long out_row1 = (static_cast<long long>(g_q1) * hq + h_q) * D;
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    __nv_bfloat162 o2 = __floats2bfloat162_rn(
-                        o_acc[dt][4 * c + 2] * inv_l1,
-                        o_acc[dt][4 * c + 3] * inv_l1);
-                    st_global_cs_u32(
-                        out + out_row1 + dt * 64 + c * 8 + col_pair,
-                        *reinterpret_cast<unsigned*>(&o2));
+                for (int dt = 0; dt < D_TILES; ++dt) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        __nv_bfloat162 o2 = __floats2bfloat162_rn(
+                            o_acc[dt][4 * c + 2] * inv_l1,
+                            o_acc[dt][4 * c + 3] * inv_l1);
+                        st_global_cs_u32(
+                            out + out_row1 + dt * 64 + c * 8 + col_pair,
+                            *reinterpret_cast<unsigned*>(&o2));
+                    }
                 }
-            }
-            if (t_in_group == 0) {
-                lse[static_cast<long long>(h_q) * total_q + g_q1] = m1 * kLn2 + logf(l1);
+                if (t_in_group == 0) {
+                    lse[static_cast<long long>(h_q) * total_q + g_q1] = m1 * kLn2 + logf(l1);
+                }
             }
         }
 
@@ -1099,11 +1222,13 @@ bool aligned_io(const Bf16* q, const Bf16* k, const Bf16* v,
     return (inputs & 15u) == 0 && (reinterpret_cast<unsigned long long>(out) & 3u) == 0;
 }
 
-template<int D_TILES, int NUM_KV_STAGES, int QueryRows>
+template<int D_TILES, int NUM_KV_STAGES, int QueryRows, int ProducerWarps = 0,
+         bool SeparateReady = false, bool EnableScoreLookahead = true>
 bool try_launch(const Bf16* q, const Bf16* k, const Bf16* v, const Bf16* sink_key,
                 const int* cu_seqlens_q, const int* cu_seqlens_k, Bf16* out, float* lse,
                 int total_q, int hq, int hkv) {
     constexpr int shared_bytes = D_TILES * (QueryRows + NUM_KV_STAGES * 2 * BN) * 128 + 1024;
+    constexpr int block_threads = kBlockThreads<QueryRows> + ProducerWarps * kWarpSize;
     struct LaunchConfig {
         int device = -1;
         int grid = 0;
@@ -1121,15 +1246,17 @@ bool try_launch(const Bf16* q, const Bf16* k, const Bf16* v, const Bf16* sink_ke
             cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
             shared_limit >= shared_bytes &&
             cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-            cudaFuncSetAttribute(long_attention<D_TILES, NUM_KV_STAGES, QueryRows>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) == cudaSuccess) {
+            cudaFuncSetAttribute(
+                long_attention<D_TILES, NUM_KV_STAGES, QueryRows, ProducerWarps,
+                               SeparateReady, EnableScoreLookahead>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) == cudaSuccess) {
             config.grid = sm_count;
         }
     }
     if (config.grid == 0) return false;
 
-    long_attention<D_TILES, NUM_KV_STAGES, QueryRows>
-        <<<config.grid, kBlockThreads<QueryRows>, shared_bytes>>>(
+    long_attention<D_TILES, NUM_KV_STAGES, QueryRows, ProducerWarps, SeparateReady, EnableScoreLookahead>
+        <<<config.grid, block_threads, shared_bytes>>>(
         q, k, v, sink_key, cu_seqlens_q, cu_seqlens_k, out, lse, total_q, hq, hkv);
     return true;
 }
@@ -1153,8 +1280,10 @@ extern "C" void solution(
         const bool launched = d == 128
             ? problem_b::hopper::try_launch<2, 3, 192>(q, k, v, sink_key, cu_seqlens_q, cu_seqlens_k,
                                                        out, lse, total_q, hq, hkv)
-            : problem_b::hopper::try_launch<4, 2, 128>(q, k, v, sink_key, cu_seqlens_q, cu_seqlens_k,
-                                                       out, lse, total_q, hq, hkv);
+            : problem_b::hopper::try_launch<4, 2, 128, problem_b::hopper::kD256ProducerWarps,
+                  (problem_b::hopper::kD256ProducerWarps > 0 && problem_b::hopper::kD256SplitReadiness),
+                  problem_b::hopper::kD256CooperativeLookahead>(
+                      q, k, v, sink_key, cu_seqlens_q, cu_seqlens_k, out, lse, total_q, hq, hkv);
         if (launched) return;
     }
 
